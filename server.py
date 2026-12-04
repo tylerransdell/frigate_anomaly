@@ -11,7 +11,9 @@ Features:
   - DINOv2 ViT-S/14 via OpenVINO (iGPU optimized)
   - Frigate API or direct RTSP camera as the frame source
   - Configurable sampling (interval) with sample/duration filters
-  - MQTT alert publishing (no auth) with an alert cooldown
+  - Home Assistant MQTT discovery (no auth): status, similarity, anomaly count,
+    interval and inference sensors appear automatically in Home Assistant,
+    along with image entities for the last frame and the newest anomaly
   - Saved-anomaly store with permanent capture scores + timestamps
 
 Run:
@@ -50,7 +52,7 @@ from torchvision import transforms
 from flask import Flask, render_template, request, jsonify, send_file, Response
 import paho.mqtt.client as mqtt
 
-__version__ = "0.1.0"
+__version__ = "0.1.1"
 
 # ============================================================================
 # BASE / DATA DIRS
@@ -151,10 +153,13 @@ DEFAULT_CONFIG = {
     "max_anomalies": 128,           # at most this many saved anomalies are kept (recent first)
     "anomaly_dedupe_threshold": 0.87,  # skip saving a new anomaly if a saved one is more similar than this
     "anomaly_dedupe_max_per_unique": 1,  # keep up to N samples from the same anomaly event; 0/null -> 1
-    "mqtt_server": "",
+    # Home Assistant over MQTT. There are no "alerts" to configure any more: the
+    # detector announces itself through MQTT discovery and keeps a handful of
+    # sensors up to date, and Home Assistant does the notifying.
+    "mqtt_server": "",              # broker hostname/IP; empty = integration disabled
     "mqtt_port": 1883,
-    "mqtt_topic": "frigate/anomaly/alert",
-    "mqtt_alert_cooldown": 60,      # seconds between alert publishes; 0 = alert on every anomaly
+    "mqtt_discovery_prefix": "homeassistant",  # HA's own default discovery prefix
+    "mqtt_base_topic": "dino_anomaly",         # where state + availability are published
     # Per-camera detection zones. Each entry is that camera's zone drawn on a
     # snapshot of THAT camera at THAT camera's resolution:
     #     "zones": {
@@ -174,16 +179,30 @@ DEFAULT_CONFIG = {
 config = dict(DEFAULT_CONFIG)
 engine_running = False
 engine_thread = None
-mqtt_client = None
 
-# MQTT alert cooldown: one alert goes out, then publishes stay quiet for
-# config["mqtt_alert_cooldown"] seconds (0 disables the throttle).
-_last_alert_at = 0.0
-alert_lock = threading.Lock()
+# MQTT / Home Assistant discovery state
+mqtt_client = None
+mqtt_connected = False
+mqtt_lock = threading.RLock()
+mqtt_last_error = None        # last connection problem, surfaced in the UI
+_mqtt_signature = None        # (server, port) the live client was built for
+_mqtt_announced = None        # (discovery_prefix, node_id, base_topic) we published under
+
+# MQTT image entities (see HA_IMAGE_DEFS): the frame the model last saw, kept as
+# JPEG bytes in memory, plus the identity of whatever image each entity was last
+# sent, so unchanged images aren't re-published on every detection cycle.
+_last_frame_jpeg = None
+_last_frame_seq = 0
+_ha_image_lock = threading.RLock()
+_ha_image_published = {}      # object_id -> identity published (None = unavailable)
+_ha_anomaly_cache = {"name": None, "data": None}
+_anomaly_time_cache = {"name": None, "iso": None}
+_HA_UNSET = object()
 
 # Model state
 compiled_model = None
 loaded_model_size = None      # model_size string ("small"/"half") holds compiled_model
+inference_device = None       # OpenVINO device the model is compiled on (always "GPU")
 preprocess = None
 
 # Baseline library (1..64 actual images saved under baselines/)
@@ -243,6 +262,7 @@ perf_stats = {
     "last_sim": None,
     "last_status": None,
     "last_detection_at": None,
+    "last_detection_iso": None,  # same moment, full ISO date/time (Home Assistant)
     "lowest_sim": None,        # lowest similarity observed since last reset
     "cumulative_infer_ms": 0.0,
     "cumulative_total_ms": 0.0,
@@ -264,11 +284,20 @@ def load_config():
         with open(CONFIG_PATH) as f:
             saved = json.load(f)
         config.update(saved)
-        # "full" (518) was removed — migrate any stored selection to "half".
-        if config.get("model_size") == "full":
-            config["model_size"] = "half"
-        _migrate_legacy_zone()
+        _migrate_config()
         log.info("Config loaded from %s", CONFIG_PATH)
+
+
+def _migrate_config():
+    """Bring a stored config forward without losing the user's setup."""
+    # "full" (518) was removed — migrate any stored selection to "half".
+    if config.get("model_size") == "full":
+        config["model_size"] = "half"
+    # MQTT alert publishing was replaced by the Home Assistant MQTT discovery
+    # integration: the alert topic/cooldown settings no longer exist.
+    for retired in ("mqtt_topic", "mqtt_alert_cooldown"):
+        config.pop(retired, None)
+    _migrate_legacy_zone()
 
 def _migrate_legacy_zone():
     """Fold the pre-per-camera `zone` + `zone_ref` fields into `zones` so
@@ -420,7 +449,7 @@ def load_model():
 def _load_model_impl():
     """Load DINOv2 via torch.hub (no HF token needed), int8 quantize with NNCF,
     compile for GPU via OpenVINO, cache the quantized IR to disk."""
-    global compiled_model, preprocess, loaded_model_size
+    global compiled_model, preprocess, loaded_model_size, inference_device
 
     image_size = get_image_size()
     loaded_model_size = config.get("model_size", "half")
@@ -461,6 +490,9 @@ def _load_model_impl():
 
         compiled_model = core.compile_model(quantized_model, "GPU")
 
+    # The model only ever runs through OpenVINO's GPU plugin (no CPU fallback),
+    # so this is the device the Home Assistant sensor reports.
+    inference_device = "GPU"
     log.info("Model compiled on GPU at %dx%d", image_size, image_size)
 
     preprocess = transforms.Compose([
@@ -1361,6 +1393,9 @@ def remove_anomaly_by_index(index: int) -> bool:
         return False
     forget_anomaly_meta(files[index - 1].name)
     load_anomalies()
+    # Removing the newest anomaly changes what "Last anomaly" should show — and
+    # emptying the store turns the entity unavailable again.
+    publish_ha_images()
     return True
 
 
@@ -1413,11 +1448,6 @@ def load_profile(name: str) -> str | None:
     src = PROFILES_DIR / name
 
     engine_running = False
-    if mqtt_client:
-        try:
-            mqtt_client.loop_stop()
-        except Exception:
-            pass
 
     for old in BASELINE_DIR.glob("baseline_*.jpg"):
         old.unlink()
@@ -1429,89 +1459,572 @@ def load_profile(name: str) -> str | None:
         config.update(DEFAULT_CONFIG)
         with open(pcfg) as f:
             config.update(json.load(f))
-        if config.get("model_size") == "full":
-            config["model_size"] = "half"
+        _migrate_config()
         save_config()
 
     global anomaly_paths, anomaly_bank, baseline_paths, baseline_bank
     load_baselines()
     load_anomalies()
+    # The restored profile may carry a different broker/prefix, so rebuild the
+    # Home Assistant link before the engine comes back up.
+    setup_mqtt(force=True)
     maybe_autostart()
     log.info("Profile loaded: %s", name)
     return None
 
 
 # ============================================================================
-# MQTT SETUP
+# HOME ASSISTANT MQTT DISCOVERY
 # ============================================================================
-def setup_mqtt():
-    """Connect to MQTT broker for alert publishing."""
-    global mqtt_client
+# There is no alert topic to publish any more. This is a plain MQTT device
+# integration: the detector announces its sensors on Home Assistant's discovery
+# prefix (default "homeassistant" — the value HA listens on out of the box) and
+# then keeps one retained JSON state message up to date. Home Assistant creates
+# the device and all of its sensors automatically; nothing needs to go into
+# configuration.yaml, and automating/notifying lives entirely in HA.
+HA_NODE_ID = "dino_anomaly"
+HA_DISCOVERY_PREFIX_DEFAULT = "homeassistant"
+HA_BASE_TOPIC_DEFAULT = "dino_anomaly"
 
-    if not config.get("mqtt_server"):
-        log.warning("No MQTT server configured, alerts disabled")
-        return
+# Static half of every sensor (what it is called, how HA should render it). The
+# live values all travel together in the JSON message built by ha_state().
+HA_SENSOR_DEFS = [
+    {
+        "object_id": "status",
+        "name": "Status",
+        "icon": "mdi:shield-alert",
+        "device_class": "enum",
+        "options": ["ANOMALY", "NORMAL", "IDLE"],
+        "description": "ANOMALY when the latest frame scored below the threshold, "
+                       "NORMAL when it scored above it, IDLE while the engine is stopped.",
+    },
+    {
+        "object_id": "lowest_similarity",
+        "name": "Lowest similarity",
+        "icon": "mdi:chart-line-variant",
+        "state_class": "measurement",
+        "suggested_display_precision": 4,
+        "description": "Lowest live cosine similarity seen since the baseline library "
+                       "or the comparison method last changed.",
+    },
+    {
+        "object_id": "stored_anomalies",
+        "name": "Stored anomalies",
+        "icon": "mdi:image-multiple",
+        "state_class": "measurement",
+        "description": "Number of anomalies currently kept in the saved-anomaly store.",
+    },
+    {
+        "object_id": "interval",
+        "name": "Sampling interval",
+        "icon": "mdi:timer-outline",
+        "device_class": "duration",
+        "unit_of_measurement": "s",
+        "state_class": "measurement",
+        "description": "Configured detection interval in seconds.",
+    },
+    {
+        "object_id": "last_inference_ms",
+        "name": "Last inference time",
+        "icon": "mdi:speedometer",
+        "device_class": "duration",
+        "unit_of_measurement": "ms",
+        "state_class": "measurement",
+        "suggested_display_precision": 1,
+        "description": "How long the most recent model inference took.",
+    },
+    {
+        "object_id": "inference_device",
+        "name": "Inference device",
+        "icon": "mdi:expansion-card",
+        "description": "OpenVINO device the DINOv2 model is compiled on.",
+    },
+    {
+        "object_id": "last_inference_at",
+        "name": "Last inference",
+        "icon": "mdi:clock-outline",
+        "device_class": "timestamp",
+        "description": "Date and time of the most recent inference.",
+    },
+    {
+        "object_id": "last_anomaly_at",
+        "name": "Last anomaly time",
+        "icon": "mdi:clock-alert-outline",
+        "device_class": "timestamp",
+        "description": "When the newest stored anomaly was captured. The anomaly "
+                       "image entity's own timestamp is only when Home Assistant "
+                       "received the picture, which is always 'just now'.",
+    },
+]
 
-    mqtt_client = mqtt.Client(
-        client_id="frigate-anomaly",
-        callback_api_version=mqtt.CallbackAPIVersion.VERSION2,
+# MQTT image entities: the last frame the model actually looked at, and the
+# newest anomaly in the store. Each gets its own availability topic, so it
+# reads `unavailable` until there is an image to show (no inference yet / an
+# empty anomaly store) instead of serving a stale or blank picture.
+HA_IMAGE_DEFS = [
+    {
+        "object_id": "last_image",
+        "name": "Last image",
+        "icon": "mdi:image-outline",
+        "description": "The most recent frame the detector looked at.",
+    },
+    {
+        "object_id": "last_anomaly",
+        "name": "Last anomaly",
+        "icon": "mdi:image-alert-outline",
+        "description": "The newest anomaly saved to the anomaly store.",
+    },
+]
+
+
+def _mqtt_base_topic() -> str:
+    """Root topic for state + availability (no leading/trailing slash)."""
+    base = str(config.get("mqtt_base_topic") or HA_BASE_TOPIC_DEFAULT).strip().strip("/")
+    return base or HA_BASE_TOPIC_DEFAULT
+
+
+def _mqtt_discovery_prefix() -> str:
+    """Home Assistant's MQTT discovery prefix."""
+    prefix = str(config.get("mqtt_discovery_prefix") or HA_DISCOVERY_PREFIX_DEFAULT)
+    prefix = prefix.strip().strip("/")
+    return prefix or HA_DISCOVERY_PREFIX_DEFAULT
+
+
+def _ha_node_id() -> str:
+    """Node id (and entity-id stem) — derived from the base topic, so two
+    detectors sharing one broker don't overwrite each other's entities."""
+    node = re.sub(r"[^A-Za-z0-9_-]+", "_", _mqtt_base_topic()).strip("_")
+    return node or HA_NODE_ID
+
+
+def _ha_state_topic() -> str:
+    return f"{_mqtt_base_topic()}/state"
+
+
+def _ha_availability_topic() -> str:
+    return f"{_mqtt_base_topic()}/availability"
+
+
+def _ha_discovery_topic(defn: dict) -> str:
+    return f"{_mqtt_discovery_prefix()}/sensor/{_ha_node_id()}/{defn['object_id']}/config"
+
+
+def _ha_device_info() -> dict:
+    """The Home Assistant device every sensor is grouped under."""
+    cam = (config.get("camera") or "").strip()
+    model_px = RESOLUTION_MAP.get(config.get("model_size", "half"), 224)
+    return {
+        "identifiers": [_ha_node_id()],
+        "name": f"DINO Anomaly Detector ({cam})" if cam else "DINO Anomaly Detector",
+        "manufacturer": "dino",
+        "model": f"DINOv2 ViT-S/14 · {model_px}px",
+        "sw_version": __version__,
+    }
+
+
+def _iso_local(value):
+    """Normalize a stored ISO timestamp to an offset-aware ISO string.
+
+    Anomaly metadata is written as local wall-clock time without an offset
+    (e.g. "2026-11-22T06:09:50"), which Home Assistant's timestamp sensor
+    rejects ("missing timezone information"), so attach this host's offset.
+    """
+    if not value:
+        return None
+    try:
+        parsed = datetime.fromisoformat(str(value))
+    except (TypeError, ValueError):
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.astimezone()      # treat it as local wall-clock time
+    return parsed.isoformat(timespec="seconds")
+
+
+def _newest_anomaly_created_at():
+    """Offset-aware capture time of the newest stored anomaly, or None.
+
+    Cached by file name: the anomaly index only needs re-reading when a new
+    anomaly becomes the newest one.
+    """
+    files = _anomaly_files()
+    if not files:
+        return None
+    newest = files[-1].name
+    with _ha_image_lock:
+        if _anomaly_time_cache.get("name") == newest:
+            return _anomaly_time_cache.get("iso")
+    meta = load_anomaly_index().get(newest) or {}
+    iso = _iso_local(meta.get("created_at"))
+    with _ha_image_lock:
+        _anomaly_time_cache["name"] = newest
+        _anomaly_time_cache["iso"] = iso
+    return iso
+
+
+def ha_state() -> dict:
+    """Current sensor values — one JSON document covering every entity.
+
+    Values that have not been measured yet are omitted instead of being sent as
+    the string "unknown". Home Assistant's MQTT sensor turns the template's
+    `default('None')` (its documented PAYLOAD_NONE) into a None value and shows
+    `unknown` silently, whereas a literal non-numeric string on a numeric
+    sensor raises a value error on every state message and a string that isn't
+    a date logs `Invalid state message` on the timestamp sensor.
+    """
+    with perf_lock:
+        perf = dict(perf_stats)
+
+    last_status = perf.get("last_status")
+    state = {
+        # "IDLE" (engine stopped / nothing measured yet) keeps the enum sensor
+        # honest instead of leaving it stuck on the last anomaly forever.
+        "status": last_status if (engine_running and last_status) else "IDLE",
+        "stored_anomalies": len(_anomaly_files()),
+        "interval": max(3.0, float(config.get("sampling_interval", 60) or 60)),
+        "camera": config.get("camera") or "",
+    }
+    # When the newest anomaly was actually captured — not when HA received the
+    # picture (which is always 'just now', including fetched-retained delivery).
+    anomaly_at = _newest_anomaly_created_at()
+    if anomaly_at:
+        state["last_anomaly_at"] = anomaly_at
+    if perf.get("lowest_sim") is not None:
+        state["lowest_similarity"] = round(float(perf["lowest_sim"]), 4)
+    if perf.get("detections"):
+        state["last_inference_ms"] = round(float(perf.get("infer_last_ms") or 0.0), 1)
+    if inference_device:
+        state["inference_device"] = inference_device
+    if perf.get("last_detection_iso"):
+        state["last_inference_at"] = perf["last_detection_iso"]
+    return state
+
+
+def _ha_sensor_config(defn: dict) -> dict:
+    """Discovery payload for one sensor (published retained, rendered by HA)."""
+    cfg = {
+        "name": defn["name"],
+        "unique_id": f"{_ha_node_id()}_{defn['object_id']}",
+        "state_topic": _ha_state_topic(),
+        # A key that is absent from the state JSON renders as "None" — Home
+        # Assistant's PAYLOAD_NONE — i.e. an `unknown` state with no warning.
+        "value_template": "{{ value_json.%s | default('None') }}" % defn["object_id"],
+        "availability_topic": _ha_availability_topic(),
+        "payload_available": "online",
+        "payload_not_available": "offline",
+        "device": _ha_device_info(),
+    }
+    for key in ("icon", "device_class", "unit_of_measurement", "state_class",
+                "suggested_display_precision", "options"):
+        if key in defn:
+            cfg[key] = defn[key]
+    return cfg
+
+
+def _ha_image_topic(object_id: str) -> str:
+    return f"{_mqtt_base_topic()}/image/{object_id}"
+
+
+def _ha_image_availability_topic(object_id: str) -> str:
+    return f"{_mqtt_base_topic()}/image/{object_id}/availability"
+
+
+def _ha_image_discovery_topic(defn: dict) -> str:
+    return f"{_mqtt_discovery_prefix()}/image/{_ha_node_id()}/{defn['object_id']}/config"
+
+
+def _ha_image_config(defn: dict) -> dict:
+    """Discovery payload for one image entity (HA serves it via image_proxy)."""
+    return {
+        "name": defn["name"],
+        "unique_id": f"{_ha_node_id()}_{defn['object_id']}",
+        "image_topic": _ha_image_topic(defn["object_id"]),
+        "content_type": "image/jpeg",
+        "image_encoding": "raw",
+        "icon": defn["icon"],
+        # One availability topic per image: "offline" means there is nothing to
+        # show yet, so Home Assistant renders the entity as unavailable.
+        "availability_topic": _ha_image_availability_topic(defn["object_id"]),
+        "payload_available": "online",
+        "payload_not_available": "offline",
+        "device": _ha_device_info(),
+    }
+
+
+def set_last_frame(jpeg: bytes):
+    """Remember the frame the model just saw, for the 'Last image' entity."""
+    global _last_frame_jpeg, _last_frame_seq
+    with _ha_image_lock:
+        _last_frame_jpeg = jpeg
+        _last_frame_seq += 1
+
+
+def _newest_anomaly_image():
+    """(name, bytes) of the newest saved anomaly, read at most once per file."""
+    files = _anomaly_files()
+    if not files:
+        return None, None
+    newest = files[-1]
+    with _ha_image_lock:
+        if _ha_anomaly_cache.get("name") == newest.name:
+            return newest.name, _ha_anomaly_cache.get("data")
+    try:
+        data = newest.read_bytes()
+    except OSError as e:
+        log.warning("Could not read anomaly image %s: %s", newest.name, e)
+        return None, None
+    with _ha_image_lock:
+        _ha_anomaly_cache["name"] = newest.name
+        _ha_anomaly_cache["data"] = data
+    return newest.name, data
+
+
+def _publish_ha_image(client, object_id: str, data, identity) -> None:
+    """Publish one image (when it changed) and keep its availability in sync."""
+    availability = _ha_image_availability_topic(object_id)
+    with _ha_image_lock:
+        previous = _ha_image_published.get(object_id, _HA_UNSET)
+    state = identity if data is not None else None
+
+    if state is None:
+        if previous is None:
+            return
+        client.publish(availability, "offline", qos=1, retain=True)
+        log.info("Home Assistant image %s: nothing to show, marked unavailable", object_id)
+    else:
+        if previous == state:
+            return
+        client.publish(availability, "online", qos=1, retain=True)
+        client.publish(_ha_image_topic(object_id), data, qos=1, retain=True)
+
+    with _ha_image_lock:
+        _ha_image_published[object_id] = state
+
+
+def publish_ha_images() -> bool:
+    """Publish the last inference frame + the newest anomaly, plus availability.
+
+    Both entities read `unavailable` while there is nothing to show: before the
+    first inference (no frame in memory) and while the anomaly store is empty.
+    """
+    client = mqtt_client
+    if client is None or not mqtt_connected:
+        return False
+    try:
+        with _ha_image_lock:
+            frame, seq = _last_frame_jpeg, _last_frame_seq
+        _publish_ha_image(client, "last_image", frame, seq if frame is not None else None)
+
+        name, data = _newest_anomaly_image()
+        _publish_ha_image(client, "last_anomaly", data, name if data is not None else None)
+    except Exception as e:
+        log.error("Home Assistant image publish failed: %s", e)
+        return False
+    return True
+
+
+def publish_ha_discovery() -> bool:
+    """(Re)announce every sensor and image on the discovery prefix, retained."""
+    client = mqtt_client
+    if client is None or not mqtt_connected:
+        return False
+    try:
+        for defn in HA_SENSOR_DEFS:
+            client.publish(_ha_discovery_topic(defn),
+                           json.dumps(_ha_sensor_config(defn)),
+                           qos=1, retain=True)
+        for defn in HA_IMAGE_DEFS:
+            client.publish(_ha_image_discovery_topic(defn),
+                           json.dumps(_ha_image_config(defn)),
+                           qos=1, retain=True)
+    except Exception as e:
+        log.error("Home Assistant discovery publish failed: %s", e)
+        return False
+    log.info("Home Assistant discovery published: %d sensor(s) + %d image(s) on %s/",
+             len(HA_SENSOR_DEFS), len(HA_IMAGE_DEFS), _mqtt_discovery_prefix())
+    return True
+
+
+def publish_ha_state() -> bool:
+    """Push the current sensor values as one retained JSON message."""
+    client = mqtt_client
+    if client is None or not mqtt_connected:
+        return False
+    try:
+        client.publish(_ha_state_topic(), json.dumps(ha_state()), qos=1, retain=True)
+    except Exception as e:
+        log.error("Home Assistant state publish failed: %s", e)
+        return False
+    return True
+
+
+def _mqtt_settings() -> tuple:
+    """Everything that needs a fresh connection when it changes."""
+    return (
+        str(config.get("mqtt_server") or "").strip(),
+        str(config.get("mqtt_port") or ""),
+        str(config.get("mqtt_base_topic") or "").strip(),
+        str(config.get("mqtt_discovery_prefix") or "").strip(),
     )
 
-    def on_connect(client, userdata, flags, rc, properties=None):
-        log.info("MQTT connected to %s:%s", config["mqtt_server"], config["mqtt_port"])
 
-    mqtt_client.on_connect = on_connect
-
-    try:
-        mqtt_client.connect(config["mqtt_server"], config["mqtt_port"], keepalive=60)
-        mqtt_client.loop_start()
-    except Exception as e:
-        log.error("MQTT connection failed: %s", e)
+def _stop_mqtt(clear_discovery: bool = False):
+    """Drop the broker link, mark the device offline and (optionally) remove its
+    discovery entries so Home Assistant doesn't keep an orphaned device."""
+    global mqtt_client, mqtt_connected, _mqtt_signature, _mqtt_announced
+    with mqtt_lock:
+        client = mqtt_client
+        announced = _mqtt_announced
         mqtt_client = None
+        mqtt_connected = False
+        _mqtt_signature = None
+        _mqtt_announced = None
+        if client is None:
+            return
+        if announced:
+            prefix, node, base = announced
+            try:
+                client.publish(f"{base}/availability", "offline", qos=1, retain=True)
+            except Exception:
+                pass
+            if clear_discovery:
+                # An empty retained payload deletes the discovery config in HA.
+                for component, defs in (("sensor", HA_SENSOR_DEFS),
+                                        ("image", HA_IMAGE_DEFS)):
+                    for defn in defs:
+                        try:
+                            client.publish(
+                                f"{prefix}/{component}/{node}/{defn['object_id']}/config",
+                                "", qos=1, retain=True,
+                            )
+                        except Exception:
+                            pass
+        try:
+            client.loop_stop()
+        except Exception:
+            pass
+        try:
+            client.disconnect()
+        except Exception:
+            pass
 
-def publish_alert(payload: dict) -> bool:
-    """Publish an alert to MQTT topic, honouring the alert cooldown.
 
-    mqtt_alert_cooldown (seconds, default 60; 0 = off) is the minimum gap between
-    two publishes: the first anomaly alerts, everything inside the window is
-    dropped. Escalation/re-notification is expected to live in the consumer
-    (Home Assistant et al.), so this only stops the firehose.
-    Returns True if the payload was actually published.
+def setup_mqtt(force: bool = False):
+    """Connect to the broker and announce the Home Assistant device.
+
+    Idempotent: an existing client for the same broker/port is reused unless
+    `force` says the MQTT settings actually changed. connect_async() plus
+    loop_start() gives paho's own reconnect handling, so a broker that is down
+    at boot (or reboots later) never wedges detection.
     """
-    global _last_alert_at
-    if not (mqtt_client and config.get("mqtt_topic")):
-        return False
+    global mqtt_client, mqtt_connected, _mqtt_signature, _mqtt_announced
+    global mqtt_last_error
+    with mqtt_lock:
+        server = str(config.get("mqtt_server") or "").strip()
+        try:
+            port = int(config.get("mqtt_port") or 1883)
+        except (TypeError, ValueError):
+            port = 1883
 
-    cooldown = float(config.get("mqtt_alert_cooldown", 60) or 0)
-    with alert_lock:
-        now = time.time()
-        if cooldown > 0 and _last_alert_at and (now - _last_alert_at) < cooldown:
-            log.info("Alert suppressed — %.0fs of %.0fs cooldown remaining",
-                     cooldown - (now - _last_alert_at), cooldown)
-            return False
-        _last_alert_at = now
+        if not server:
+            _stop_mqtt(clear_discovery=True)
+            mqtt_last_error = "no broker configured"
+            log.info("No MQTT broker configured — Home Assistant discovery is off")
+            return
 
-    try:
-        mqtt_client.publish(
-            config["mqtt_topic"],
-            json.dumps(payload),
-            qos=1,
+        signature = (server, port)
+        if mqtt_client is not None and _mqtt_signature == signature and not force:
+            return
+
+        desired = (_mqtt_discovery_prefix(), _ha_node_id(), _mqtt_base_topic())
+        _stop_mqtt(clear_discovery=(_mqtt_announced is not None
+                                   and _mqtt_announced != desired))
+
+        client = mqtt.Client(
+            client_id="dino-anomaly",
+            callback_api_version=mqtt.CallbackAPIVersion.VERSION2,
         )
-        log.info("Alert published to %s", config["mqtt_topic"])
-        return True
-    except Exception as e:
-        log.error("MQTT publish failed: %s", e)
-        return False
+        client.reconnect_delay_set(min_delay=1, max_delay=60)
+        # Last will: HA marks every entity unavailable if this process dies.
+        client.will_set(_ha_availability_topic(), "offline", qos=1, retain=True)
+
+        def on_connect(client, userdata, flags, reason_code, properties=None):
+            global mqtt_connected, mqtt_last_error
+            if getattr(reason_code, "is_failure", False):
+                mqtt_last_error = f"broker refused the connection: {reason_code}"
+                log.error("MQTT connection rejected by %s:%s (%s)",
+                          server, port, reason_code)
+                return
+            mqtt_connected = True
+            mqtt_last_error = None
+            log.info("MQTT connected to %s:%s", server, port)
+            try:
+                client.publish(_ha_availability_topic(), "online", qos=1, retain=True)
+            except Exception as e:
+                log.warning("Could not publish MQTT availability: %s", e)
+            publish_ha_discovery()
+            publish_ha_state()
+            # Images last: availability is "offline" until there is one to show.
+            publish_ha_images()
+
+        def on_disconnect(client, userdata, flags, reason_code, properties=None):
+            global mqtt_connected
+            mqtt_connected = False
+            if getattr(reason_code, "is_failure", False):
+                log.warning("MQTT connection lost (%s) — reconnecting", reason_code)
+            else:
+                log.info("MQTT disconnected")
+
+        def on_connect_fail(client, userdata):
+            """Socket-level connect failure (broker down/unreachable)."""
+            global mqtt_last_error
+            mqtt_last_error = f"cannot reach {server}:{port}"
+            log.warning("MQTT connection to %s:%s failed — retrying", server, port)
+
+        client.on_connect = on_connect
+        client.on_disconnect = on_disconnect
+        client.on_connect_fail = on_connect_fail
+
+        try:
+            client.connect_async(server, port, keepalive=60)
+            client.loop_start()
+        except Exception as e:
+            mqtt_last_error = str(e)
+            log.error("MQTT connection failed: %s", e)
+            return
+
+        mqtt_client = client
+        _mqtt_signature = signature
+        _mqtt_announced = desired
+        log.info("MQTT client started for %s:%s (discovery prefix %s, state topic %s)",
+                 server, port, desired[0], _ha_state_topic())
+
+
+def _apply_mqtt_settings(previous: tuple):
+    """Re-apply the Home Assistant link after a settings change.
+
+    Discovery is republished too: the device name, model and sampling interval
+    all ride in it, and those are exactly what a settings save can change.
+    """
+    setup_mqtt(force=(_mqtt_settings() != previous))
+    publish_ha_discovery()
+    publish_ha_state()
+    publish_ha_images()
+
 
 # ============================================================================
 # DASHBOARD HELPERS
 # ============================================================================
 def add_snippet(image: Image.Image, similarity: float, is_anomaly: bool):
-    """Add a detection result to the dashboard (keeps last 8)."""
+    """Add a detection result to the dashboard (keeps last 8).
+
+    The same JPEG doubles as Home Assistant's "Last image" entity, so the frame
+    costs one encode rather than two.
+    """
     # Encode image as base64 data URI
     buf = BytesIO()
     image.save(buf, format="JPEG", quality=60)
-    b64 = base64.b64encode(buf.getvalue()).decode()
+    jpeg = buf.getvalue()
+    b64 = base64.b64encode(jpeg).decode()
     data_uri = f"data:image/jpeg;base64,{b64}"
 
     snippet = {
@@ -1525,6 +2038,9 @@ def add_snippet(image: Image.Image, similarity: float, is_anomaly: bool):
         recent_snippets.insert(0, snippet)
         while len(recent_snippets) > 8:
             recent_snippets.pop()
+
+    set_last_frame(jpeg)
+    publish_ha_images()
 
 # ============================================================================
 # DETECTION ENGINE (Background Thread)
@@ -1672,6 +2188,15 @@ def detection_loop():
                 perf_stats["last_sim"] = round(float(similarity), 4)
                 perf_stats["last_status"] = "ANOMALY" if is_anomaly else "NORMAL"
                 perf_stats["last_detection_at"] = datetime.now().strftime("%H:%M:%S")
+                # Same moment with the date and UTC offset — the value Home
+                # Assistant's timestamp sensor consumes.
+                perf_stats["last_detection_iso"] = (
+                    datetime.now().astimezone().isoformat(timespec="seconds"))
+
+            # ---- HOME ASSISTANT SENSORS ----
+            # One retained JSON state message per detection; a no-op when no
+            # broker is configured (the client/connection check fails first).
+            publish_ha_state()
 
             log.info(
                 "DETECT cam=%s sim=%.4f conf=%.1f%% status=%s thresh=%.2f fetch=%.1fms infer=%.1fms total=%.1fms",
@@ -1706,25 +2231,14 @@ def detection_loop():
                         # Duration window complete — evaluate
                         min_samples = config.get("min_samples") or 1   # 0/null -> 1
                         if duration_anomaly_count >= min_samples:
-                            # CONFIRMED ANOMALY
+                            # CONFIRMED ANOMALY (notified by Home Assistant)
                             log.info(
-                                "🚨 ALERT: %d/%d samples anomalous over %.0fs",
+                                "🚨 ANOMALY CONFIRMED: %d/%d samples anomalous over %.0fs",
                                 duration_anomaly_count, duration_sample_count, elapsed
                             )
-
-                            payload = {
-                                "camera": config["camera"],
-                                "similarity": round(similarity, 4),
-                                "anomaly_count": duration_anomaly_count,
-                                "sample_count": duration_sample_count,
-                                "duration": round(elapsed, 1),
-                                "timestamp": datetime.now().isoformat(),
-                            }
-                            publish_alert(payload)
-
                         else:
                             log.info(
-                                "Duration window ended: %d/%d anomalous (need %d), no alert",
+                                "Duration window ended: %d/%d anomalous (need %d), not confirmed",
                                 duration_anomaly_count, duration_sample_count, min_samples
                             )
 
@@ -1736,15 +2250,11 @@ def detection_loop():
                     add_snippet(img, similarity, is_anomaly)
                     continue
             else:
-                # No duration filter — simple threshold check
+                # No duration filter — simple threshold check. The anomaly is
+                # already in the store and on the Home Assistant status sensor;
+                # any notification/escalation is Home Assistant's job.
                 if is_anomaly:
                     log.info("⚠ Anomaly detected (sim: %.3f)", similarity)
-                    payload = {
-                        "camera": config["camera"],
-                        "similarity": round(similarity, 4),
-                        "timestamp": datetime.now().isoformat(),
-                    }
-                    publish_alert(payload)
 
             add_snippet(img, similarity, is_anomaly)
 
@@ -1769,12 +2279,16 @@ def get_config():
                     "version": __version__,
                     "model_ready": compiled_model is not None,
                     "model_loading": model_loading,
-                    "model_error": model_error})
+                    "model_error": model_error,
+                    "inference_device": inference_device,
+                    "mqtt_connected": mqtt_connected,
+                    "mqtt_error": mqtt_last_error})
 
 @app.route("/api/config", methods=["POST"])
 def post_config():
     global config
     old_camera = config.get("camera")
+    old_mqtt = _mqtt_settings()
     incoming = request.json or {}
     config.update(incoming)
 
@@ -1784,6 +2298,15 @@ def post_config():
     if isinstance(config.get("rtsp_url"), str):
         config["rtsp_url"] = config["rtsp_url"].strip()
 
+    # Home Assistant / MQTT settings (broker, discovery prefix, state topic).
+    try:
+        config["mqtt_port"] = int(config.get("mqtt_port") or 1883)
+    except (TypeError, ValueError):
+        config["mqtt_port"] = 1883
+    for key in ("mqtt_server", "mqtt_base_topic", "mqtt_discovery_prefix"):
+        if isinstance(config.get(key), str):
+            config[key] = config[key].strip()
+
     cam = config.get("camera") or ""
     if not cam:
         # Zones/baselines are keyed by camera name; without one there is nothing
@@ -1791,6 +2314,7 @@ def post_config():
         log.warning("Config saved without a camera name — zone not stored")
         reset_lowest_score()
         save_config()
+        _apply_mqtt_settings(old_mqtt)
         return jsonify({"status": "Config saved",
                         "warning": "No camera name — detection zone not stored"})
 
@@ -1843,6 +2367,7 @@ def post_config():
 
     reset_lowest_score()
     save_config()
+    _apply_mqtt_settings(old_mqtt)
     return jsonify({"status": "Config saved"})
 
 @app.route("/api/cameras")
@@ -2139,13 +2664,15 @@ def api_start_engine():
     if baseline_bank is None or len(baseline_bank) == 0:
         return jsonify({"running": False, "error": "No baseline. Capture one first."}), 400
 
-    # Setup MQTT
+    # Bring up (or reuse) the Home Assistant MQTT link.
     setup_mqtt()
 
     # Start engine thread
     engine_running = True
     engine_thread = threading.Thread(target=detection_loop, daemon=True)
     engine_thread.start()
+    # Status flips from IDLE to the first real reading as soon as it samples.
+    publish_ha_state()
 
     return jsonify({"running": True, "status": "Engine started"})
 
@@ -2153,8 +2680,9 @@ def api_start_engine():
 def api_stop_engine():
     global engine_running
     engine_running = False
-    if mqtt_client:
-        mqtt_client.loop_stop()
+    # Keep the MQTT link up (the device stays available in Home Assistant) and
+    # just report that detection is idle.
+    publish_ha_state()
     return jsonify({"running": False, "status": "Engine stopped"})
 
 @app.route("/api/snapshot")
@@ -2239,6 +2767,14 @@ def api_dashboard():
         "model_error": model_error,
         "perf": perf,
         "anomaly_count": len(_anomaly_files()),
+        "mqtt": {
+            "enabled": bool(config.get("mqtt_server")),
+            "connected": mqtt_connected,
+            "server": config.get("mqtt_server") or "",
+            "error": mqtt_last_error,
+            "discovery_prefix": _mqtt_discovery_prefix(),
+            "state_topic": _ha_state_topic(),
+        },
     }
     return jsonify(_json_safe(payload))
 
@@ -2257,6 +2793,9 @@ if __name__ == "__main__":
     log.info("Starting Frigate Anomaly Detector PWA v%s on http://0.0.0.0:%d",
              __version__, args.port)
     log.info("Data directory: %s", DATA_DIR)
+    # Announce the Home Assistant device right away so its sensors exist before
+    # the engine's first sample (they read IDLE until detection starts).
+    setup_mqtt()
     # Pick up an RTSP capture plan that was running when the service stopped.
     resume_rtsp_schedule()
     maybe_autostart()

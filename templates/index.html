@@ -317,17 +317,19 @@
   </label>
   <input id="duration-filter" type="number" min="0" value="0">
 
-  <label>Min Samples for Alert
-    <span class="hint">At least this many samples must be anomalous (0/null defaults to 1).</span>
+  <label>Min Samples to Confirm
+    <span class="hint">At least this many samples must be anomalous inside the duration window before the event is confirmed (0/null defaults to 1).</span>
   </label>
   <input id="min-samples" type="number" min="0" value="5">
 </div>
 
-<!-- MQTT ALERTS -->
-<h2>📡 MQTT Alerts</h2>
+<!-- HOME ASSISTANT -->
+<h2>🏠 Home Assistant</h2>
 <div class="card">
-  <label>MQTT Server
-    <span class="hint">e.g. 192.168.1.50 or mqtt.local</span>
+  <p class="hint">Point this at Home Assistant's MQTT broker and the detector appears as a device with its sensors already wired — no YAML, no alert topics. The discovery prefix defaults to <b>homeassistant</b> (the value HA listens on), so auto-discovery just works; notifications and escalation stay in Home Assistant.</p>
+
+  <label>MQTT Broker
+    <span class="hint">e.g. 192.168.1.50 or homeassistant.local. Leave empty to turn the integration off.</span>
   </label>
   <input id="mqtt-server" type="text" placeholder="192.168.1.50">
 
@@ -336,15 +338,18 @@
   </label>
   <input id="mqtt-port" type="number" value="1883">
 
-  <label>Alert Topic
-    <span class="hint">e.g. frigate/anomaly/alert</span>
+  <label>Discovery Prefix
+    <span class="hint">Home Assistant's MQTT discovery prefix. Leave as homeassistant unless you changed it in HA (Settings → Devices &amp; Services → MQTT).</span>
   </label>
-  <input id="mqtt-topic" type="text" placeholder="frigate/anomaly/alert">
+  <input id="mqtt-discovery-prefix" type="text" placeholder="homeassistant">
 
-  <label>Alert Cooldown (seconds)
-    <span class="hint">Send one alert, then stay quiet this long. 60 = 1 min, 3600 = 1 hour, 86400 = 1 day. 0 = alert on every anomaly. Escalation belongs in your alerting system, not here.</span>
+  <label>Base Topic
+    <span class="hint">Root for the sensor state and availability messages (e.g. dino_anomaly → dino_anomaly/state).</span>
   </label>
-  <input id="mqtt-alert-cooldown" type="number" min="0" step="1" value="60">
+  <input id="mqtt-base-topic" type="text" placeholder="dino_anomaly">
+
+  <div class="hint" id="mqtt-status" style="margin-top:8px;color:var(--muted);"></div>
+  <p class="hint">Sensors: anomaly/normal status, lowest live similarity, stored anomalies, sampling interval, last inference time, inference device, and the date/time of the last inference.</p>
 </div>
 
 <!-- BASELINE LIBRARY -->
@@ -918,10 +923,10 @@ async function saveConfig() {
     sampling_interval: parseInt(document.getElementById('sampling-interval').value),
     duration_filter: parseInt(document.getElementById('duration-filter').value),
     min_samples: parseInt(document.getElementById('min-samples').value),
-    mqtt_server: document.getElementById('mqtt-server').value,
-    mqtt_port: parseInt(document.getElementById('mqtt-port').value),
-    mqtt_topic: document.getElementById('mqtt-topic').value,
-    mqtt_alert_cooldown: Math.max(0, parseInt(document.getElementById('mqtt-alert-cooldown').value) || 0),
+    mqtt_server: document.getElementById('mqtt-server').value.trim(),
+    mqtt_port: parseInt(document.getElementById('mqtt-port').value) || 1883,
+    mqtt_discovery_prefix: document.getElementById('mqtt-discovery-prefix').value.trim() || 'homeassistant',
+    mqtt_base_topic: document.getElementById('mqtt-base-topic').value.trim() || 'dino_anomaly',
     max_anomalies: 128,
     anomaly_dedupe_threshold: parseFloat(document.getElementById('anomaly-dedupe').value),
     anomaly_dedupe_max_per_unique: Math.max(1, parseInt(document.getElementById('anomaly-dedupe-max').value) || 1),
@@ -1321,6 +1326,23 @@ async function pollDashboard() {
     const data = await res.json();
     updateEngineStatus(data.engine_running);
     updateModelStatus(data);
+    // Home Assistant / MQTT link status
+    const mqttEl = document.getElementById('mqtt-status');
+    if (mqttEl && data.mqtt) {
+      const m = data.mqtt;
+      if (!m.enabled) {
+        mqttEl.textContent = 'MQTT broker not configured — Home Assistant discovery is off.';
+        mqttEl.style.color = 'var(--muted)';
+      } else if (m.connected) {
+        mqttEl.textContent = `✓ Connected to ${m.server} — discovered in Home Assistant `
+          + `(${m.discovery_prefix}/sensor/…, state ${m.state_topic})`;
+        mqttEl.style.color = '#4caf50';
+      } else {
+        mqttEl.textContent = `⏳ Not connected to ${m.server}`
+          + (m.error ? ` — ${m.error}` : ' — retrying...');
+        mqttEl.style.color = '#ffa502';
+      }
+    }
     // Lowest observed score
     const lowEl = document.getElementById('lowest-score');
     if (lowEl) {
@@ -1429,10 +1451,9 @@ pollDashboard();
       document.getElementById('min-samples').value = data.min_samples || 5;
       document.getElementById('mqtt-server').value = data.mqtt_server || '';
       document.getElementById('mqtt-port').value = data.mqtt_port || 1883;
-      document.getElementById('mqtt-topic').value = data.mqtt_topic || '';
-      document.getElementById('mqtt-alert-cooldown').value =
-        (data.mqtt_alert_cooldown !== undefined && data.mqtt_alert_cooldown !== null)
-          ? data.mqtt_alert_cooldown : 60;
+      document.getElementById('mqtt-discovery-prefix').value =
+        data.mqtt_discovery_prefix || 'homeassistant';
+      document.getElementById('mqtt-base-topic').value = data.mqtt_base_topic || 'dino_anomaly';
       document.getElementById('anomaly-dedupe').value = data.anomaly_dedupe_threshold || 0.87;
       document.getElementById('anomaly-dedupe-max').value = data.anomaly_dedupe_max_per_unique || 1;
       if (data.zone) {
